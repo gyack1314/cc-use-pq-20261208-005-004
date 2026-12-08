@@ -36,6 +36,15 @@ module bench_control #(
     output reg apply_event,
     output reg [15:0] apply_cycles,
 
+    // Per-lane signed 16-bit time compensation. Each lane has one bounded
+    // context table; a blocked lane means another update cannot preserve the
+    // admission basis of every still-buffered record and must be retried.
+    input wire [1:0] comp_can_update,
+    output reg [1:0] comp_update,
+    output reg [31:0] comp_value,
+    output reg comp_enabled,
+    input wire [31:0] comp_active,
+
     input wire audit_detail_valid,
     input wire [31:0] audit_detail,
     input wire [3:0] audit_level,
@@ -76,6 +85,9 @@ module bench_control #(
     localparam [7:0] ACTIVE_HEALTH   = 8'h6c;
     localparam [7:0] SNAP_RX_STALL  = 8'h70;
     localparam [7:0] SNAP_TX_STALL  = 8'h74;
+    localparam [7:0] COMP_MODE      = 8'h78;
+    localparam [7:0] COMP_A         = 8'h7c;
+    localparam [7:0] COMP_B         = 8'hf0;
     localparam [7:0] METRICS_FIRST  = 8'h80;
     localparam [7:0] METRICS_LAST   = 8'hbc;
 
@@ -90,6 +102,7 @@ module bench_control #(
     reg [31:0] answer;
     reg bad_address;
     reg bad_write;
+    reg [1:0] comp_blocked;
 
     wire take = req_valid && req_ready;
     wire is_write = take && req_write;
@@ -100,6 +113,19 @@ module bench_control #(
     wire config_valid = comparison_span < 17'h08000 &&
                         staged_step != 0 && !staged_step[15] && staged_silence != 0 &&
                         staged_kinds[3:0] != 0 && staged_kinds[7:4] != 0;
+
+    wire is_comp_a = req_addr == COMP_A;
+    wire is_comp_b = req_addr == COMP_B;
+    wire is_comp = is_comp_a || is_comp_b;
+    wire comp_lane = is_comp_b;
+    // Sign-extended 32-bit write carrying a signed 16-bit value. -32768 is
+    // rejected because its 16-bit pattern cannot be a signed half-circle.
+    wire signed_value_ok = req_data == {{16{req_data[15]}}, req_data[15:0]} &&
+                           req_data[15:0] != 16'h8000;
+    // The retryable rejection is decided only by the live context capacity;
+    // comp_blocked is a status latch reporting the most recent rejection and
+    // must not itself block a later request once capacity returned.
+    wire comp_update_retry = is_write && is_comp && !comp_can_update[comp_lane];
 
     wire in_audit_range = req_addr >= AUDIT_FIRST && req_addr <= AUDIT_LAST;
     wire in_metrics_range = req_addr >= METRICS_FIRST && req_addr <= METRICS_LAST;
@@ -124,7 +150,10 @@ module bench_control #(
         bad_address = 0;
         case (req_addr)
             IDENTIFICATION: answer = 32'h43415001;
-            STATUS_ACTION: answer = {8'd0, blockers, epoch, 5'd0, config_valid, quiescent, pending};
+            // blockers[7] is always zero; its space carries the two retry
+            // latches and the compensation-enable flag.
+            STATUS_ACTION: answer = {7'd0, comp_enabled, comp_blocked, blockers[6:0],
+                                     epoch, 4'd0, config_valid, quiescent, pending};
             STAGED_WINDOW: answer = {staged_future, staged_age};
             STAGED_SOURCE: answer = {staged_kinds, staged_wait, staged_step};
             ACTIVE_WINDOW: answer = {max_future, max_age};
@@ -147,6 +176,11 @@ module bench_control #(
             ACTIVE_HEALTH: answer = {16'd0, silence_limit};
             SNAP_RX_STALL: answer = metrics_long_stall[31:0];
             SNAP_TX_STALL: answer = {16'd0, metrics_long_stall[47:32]};
+            COMP_MODE: answer = {31'd0, comp_enabled};
+            // While disabled the feature reads back zero even though the
+            // context tables still resolve records already in the pipeline.
+            COMP_A: answer = comp_enabled ? {{16{comp_active[15]}}, comp_active[15:0]} : 32'd0;
+            COMP_B: answer = comp_enabled ? {{16{comp_active[31]}}, comp_active[31:16]} : 32'd0;
             default: begin
                 if (aligned && in_audit_range)
                     answer = audit_count;
@@ -162,6 +196,20 @@ module bench_control #(
         case (req_addr)
             STAGED_SOURCE, STAGED_WINDOW: bad_write = pending;
             STAGED_HEALTH: bad_write = pending || req_data[31:16] != 0;
+            COMP_MODE: begin
+                // Enable (32) and disable (64) are always accepted; disabling
+                // only switches the output layout and never needs a context.
+                if (req_data == 32'd32 || req_data == 32'd64)
+                    bad_write = 0;
+                else
+                    bad_write = 1;
+            end
+            COMP_A, COMP_B: begin
+                if (!comp_enabled || !signed_value_ok)
+                    bad_write = 1;
+                else
+                    bad_write = comp_update_retry;
+            end
             STATUS_ACTION: begin
                 case (req_data)
                     32'd1: bad_write = pending || !config_valid;
@@ -196,6 +244,10 @@ module bench_control #(
             elapsed <= 0;
             apply_cycles <= 0;
             apply_event <= 0;
+            comp_enabled <= 0;
+            comp_update <= 0;
+            comp_value <= 0;
+            comp_blocked <= 0;
         end else begin
             if (take) begin
                 rsp_valid <= 1;
@@ -205,11 +257,27 @@ module bench_control #(
                 rsp_valid <= 0;
 
             apply_event <= 0;
+            comp_update <= 0;
+            // Sticky per-lane evidence of the last retryable compensation
+            // rejection; a later accepted update on that lane clears it.
+            if (is_write && is_comp && comp_update_retry)
+                comp_blocked[comp_lane] <= 1;
+            else if (is_write && is_comp && !bad_write)
+                comp_blocked[comp_lane] <= 0;
+
             if (is_write && !bad_write) begin
                 case (req_addr)
                     STAGED_SOURCE: {staged_kinds, staged_wait, staged_step} <= req_data;
                     STAGED_WINDOW: {staged_future, staged_age} <= req_data;
                     STAGED_HEALTH: staged_silence <= req_data[15:0];
+                    COMP_MODE: comp_enabled <= (req_data == 32'd32);
+                    COMP_A, COMP_B: begin
+                        // Only a changed value spends a context-table entry.
+                        if (req_data[15:0] != comp_active[comp_lane*16 +: 16]) begin
+                            comp_update[comp_lane] <= 1;
+                            comp_value[comp_lane*16 +: 16] <= req_data[15:0];
+                        end
+                    end
                     default: begin end
                 endcase
             end

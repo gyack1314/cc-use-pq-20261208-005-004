@@ -48,7 +48,7 @@ module capture_hub #(
     wire [1:0] put_ready;
     wire [1:0] head_valid;
     wire [1:0] head_take;
-    wire [223:0] head_meta;
+    wire [225:0] head_meta;
     wire [255:0] head_payload;
     wire [5:0] occupancy;
     wire [5:0] peak;
@@ -65,11 +65,25 @@ module capture_hub #(
     wire launch;
     wire launch_lane;
     wire launch_late;
+    wire launch_context_gen;
+    wire [15:0] launch_raw;
+    wire [15:0] launch_comp;
     wire [111:0] launch_meta;
     wire [127:0] launch_payload;
     wire complete;
     wire complete_lane;
     wire complete_late;
+    wire complete_context;
+    wire complete_context_gen;
+    wire comp_enabled;
+    wire [1:0] comp_update;
+    wire [31:0] comp_value;
+    wire [1:0] comp_can_update;
+    wire [31:0] comp_active;
+    wire [31:0] head_comp;
+    wire [31:0] head_raw;
+    wire [1:0] admit_pulse;
+    wire [1:0] active_gen;
     wire late_event;
     wire late_lane;
     wire [15:0] late_seq;
@@ -120,8 +134,14 @@ module capture_hub #(
             wire [3:0] policy_code;
             wire [15:0] policy_seq;
             wire [7:0] policy_detail;
-            wire [111:0] put_meta;
+            wire [112:0] put_meta;
+            wire [15:0] put_raw;
             wire [127:0] put_payload;
+            wire [15:0] lane_active_comp;
+            wire lane_active_gen;
+            // While the feature is disabled new admissions use zero
+            // compensation, matching the D3 layout that carries no offset.
+            wire [15:0] lane_effective_comp = comp_enabled ? lane_active_comp : 16'd0;
 
             record_rx #(.IDLE_LIMIT(INPUT_TIMEOUT)) receiver (
                 .clk(clk),
@@ -157,6 +177,8 @@ module capture_hub #(
                 .max_future(max_future),
                 .max_step(max_step),
                 .allowed_kinds(allowed_kinds[lane*4 +: 4]),
+                .lane_comp(lane_effective_comp),
+                .lane_comp_gen(lane_active_gen),
                 .frame_valid(frame_valid),
                 .frame_ready(frame_ready),
                 .frame_seq(frame_seq),
@@ -168,12 +190,29 @@ module capture_hub #(
                 .record_valid(put_valid[lane]),
                 .record_ready(put_ready[lane]),
                 .record_meta(put_meta),
+                .record_raw(put_raw),
                 .record_payload(put_payload),
                 .idle(policy_idle[lane]),
+                .admit_pulse(admit_pulse[lane]),
                 .event_valid(policy_event),
                 .event_code(policy_code),
                 .event_seq(policy_seq),
                 .event_detail(policy_detail)
+            );
+
+            comp_bank compensation (
+                .clk(clk),
+                .reset(reset),
+                .update_valid(comp_update[lane]),
+                .update_comp(comp_value[lane*16 +: 16]),
+                .admit(admit_pulse[lane]),
+                .release_pulse(complete_context && complete_lane == lane),
+                .release_gen(complete_context_gen),
+                .active_comp(lane_active_comp),
+                .active_gen(lane_active_gen),
+                .can_update(comp_can_update[lane]),
+                .lookup_gen(head_meta[lane*113 + 112]),
+                .lookup_comp(head_comp[lane*16 +: 16])
             );
 
             sample_ring #(.DEPTH(SLOT_DEPTH), .ADDR_WIDTH(SLOT_ADDR)) storage (
@@ -182,10 +221,12 @@ module capture_hub #(
                 .put_valid(put_valid[lane]),
                 .put_ready(put_ready[lane]),
                 .put_meta(put_meta),
+                .put_raw(put_raw),
                 .put_payload(put_payload),
                 .head_valid(head_valid[lane]),
                 .head_take(head_take[lane]),
-                .head_meta(head_meta[lane*112 +: 112]),
+                .head_meta(head_meta[lane*113 +: 113]),
+                .head_raw(head_raw[lane*16 +: 16]),
                 .head_payload(head_payload[lane*128 +: 128]),
                 .occupancy(occupancy[lane*3 +: 3]),
                 .peak(peak[lane*3 +: 3])
@@ -220,6 +261,8 @@ module capture_hub #(
                 {health_seq, health_detail, health_code, LANE_ID, HEALTH_ORIGIN};
 
             assign queue_full[lane] = occupancy[lane*3 +: 3] == SLOT_DEPTH;
+            assign comp_active[lane*16 +: 16] = lane_active_comp;
+            assign active_gen[lane] = lane_active_gen;
             assign item_valid[RX_ORIGIN] = rx_fault;
             assign item_valid[POLICY_ORIGIN] = policy_event;
             assign items[RX_ORIGIN*32 +: 32] =
@@ -237,12 +280,17 @@ module capture_hub #(
         .wait_limit(wait_limit),
         .head_valid(head_valid),
         .head_meta(head_meta),
+        .head_raw(head_raw),
         .head_payload(head_payload),
+        .head_comp(head_comp),
         .head_take(head_take),
         .launch_ready(launch_ready),
         .launch(launch),
         .launch_lane(launch_lane),
         .launch_late(launch_late),
+        .launch_context_gen(launch_context_gen),
+        .launch_raw(launch_raw),
+        .launch_comp(launch_comp),
         .launch_meta(launch_meta),
         .launch_payload(launch_payload),
         .event_valid(late_event),
@@ -259,6 +307,10 @@ module capture_hub #(
         .launch_lane(launch_lane),
         .launch_late(launch_late),
         .launch_meta(launch_meta),
+        .launch_raw(launch_raw),
+        .launch_comp(launch_comp),
+        .launch_context_gen(launch_context_gen),
+        .comp_mode(comp_enabled),
         .launch_payload(launch_payload),
         .idle(output_idle),
         .out_byte(tx_byte),
@@ -268,7 +320,9 @@ module capture_hub #(
         .out_ready(tx_ready),
         .complete(complete),
         .complete_lane(complete_lane),
-        .complete_late(complete_late)
+        .complete_late(complete_late),
+        .complete_context(complete_context),
+        .complete_context_gen(complete_context_gen)
     );
 
     assign item_valid[4] = late_event;
@@ -345,6 +399,11 @@ module capture_hub #(
         .health_sequence(health_sequence),
         .apply_event(apply_event),
         .apply_cycles(apply_cycles),
+        .comp_can_update(comp_can_update),
+        .comp_update(comp_update),
+        .comp_value(comp_value),
+        .comp_enabled(comp_enabled),
+        .comp_active(comp_active),
         .audit_detail_valid(audit_detail_valid),
         .audit_detail(audit_detail),
         .audit_level(audit_level),

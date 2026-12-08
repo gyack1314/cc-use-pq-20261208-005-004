@@ -4,7 +4,7 @@ VVP ?= vvp
 YOSYS ?= yosys
 BUILD ?= build
 RTL := $(sort $(wildcard rtl/*.v rtl/*/*.v))
-UNITS := buffer_tb operations_tb receiver_tb
+UNITS := buffer_tb operations_tb receiver_tb compensation_tb
 UNIT_RUNS := $(addprefix $(BUILD)/,$(UNITS))
 .PHONY: all test synth acceptance clean
 all: test synth

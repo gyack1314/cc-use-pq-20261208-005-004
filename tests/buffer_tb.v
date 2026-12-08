@@ -23,7 +23,7 @@ module buffer_tb;
     reg drain = 0;
     reg [7:0] limit = 3;
     reg [1:0] available = 0;
-    reg [223:0] two_meta = 0;
+    reg [225:0] two_meta = 0;
     reg receiver_ready = 0;
     wire launch, lane, late;
     wire [1:0] taken;
@@ -32,8 +32,10 @@ module buffer_tb;
     window_arbiter merger (
         .clk(clk), .reset(reset), .new_session(session), .drain(drain),
         .wait_limit(limit), .head_valid(available), .head_meta(two_meta),
-        .head_payload(256'd0), .head_take(taken), .launch_ready(receiver_ready),
+        .head_raw(32'd0), .head_payload(256'd0), .head_comp(32'd0),
+        .head_take(taken), .launch_ready(receiver_ready),
         .launch(launch), .launch_lane(lane), .launch_late(late),
+        .launch_context_gen(), .launch_raw(), .launch_comp(),
         .launch_meta(), .launch_payload(), .event_valid(late_notice),
         .event_lane(), .event_seq(late_seq), .event_detail()
     );
@@ -137,7 +139,7 @@ module buffer_tb;
         @(negedge clk);
         available = 1;
         two_meta[111:64] = 48'h000000100010;
-        two_meta[223:176] = 48'h000000100010;
+        two_meta[224:177] = 48'h000000100010;
         repeat (5) @(negedge clk);
         check_grant(0, 0, 0);
         receiver_ready = 1;
@@ -155,8 +157,8 @@ module buffer_tb;
         check_grant(1, 2, 0);
         @(negedge clk);
         available = 2;
-        two_meta[223:176] = 48'h000000010010;
-        two_meta[127:112] = 16'h67fa;
+        two_meta[224:177] = 48'h000000010010;
+        two_meta[128:113] = 16'h67fa;
         drain = 1;
         #1;
         check_grant(1, 2, 1);
